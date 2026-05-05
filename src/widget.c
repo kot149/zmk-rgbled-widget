@@ -1,5 +1,6 @@
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/led.h>
 #include <zephyr/init.h>
 #include <zephyr/kernel.h>
@@ -40,6 +41,16 @@ BUILD_ASSERT(DT_NODE_EXISTS(DT_ALIAS(led_blue)),
 BUILD_ASSERT(!(SHOW_LAYER_CHANGE && SHOW_LAYER_COLORS),
              "CONFIG_RGBLED_WIDGET_SHOW_LAYER_CHANGE and CONFIG_RGBLED_WIDGET_SHOW_LAYER_COLORS "
              "are mutually exclusive");
+
+#if IS_ENABLED(CONFIG_RGBLED_WIDGET_CHARGING_INDICATOR)
+#define CHG_NODE DT_NODELABEL(chg_stat)
+BUILD_ASSERT(DT_NODE_EXISTS(CHG_NODE), "A node label 'chg_stat' is required for charging status");
+BUILD_ASSERT(DT_NODE_HAS_STATUS(CHG_NODE, okay),
+             "The node label 'chg_stat' must be enabled for charging status");
+#define CHG_CTLR DT_GPIO_CTLR_BY_IDX(CHG_NODE, gpios, 0)
+#define CHG_PIN_NUM DT_GPIO_PIN_BY_IDX(CHG_NODE, gpios, 0)
+#define CHG_PIN_FLAGS (GPIO_INPUT | GPIO_PULL_UP)
+#endif
 
 // GPIO-based LED device and indices of red/green/blue LEDs inside its DT node
 static const struct device *led_dev = DEVICE_DT_GET(LED_GPIO_NODE_ID);
@@ -95,6 +106,49 @@ static bool initialized = false;
 
 // track current color for persistent indicators (layer color)
 uint8_t led_current_color = 0;
+uint8_t led_layer_color = 0;
+
+#if SHOW_LAYER_COLORS
+static void update_layer_color(void);
+#endif
+
+static struct k_work_delayable indicate_connectivity_work;
+
+#if SHOW_LAYER_CHANGE
+static struct k_work_delayable layer_indicate_work;
+#endif
+
+#if IS_ENABLED(CONFIG_RGBLED_WIDGET_CHARGING_INDICATOR)
+static const struct device *chg_dev = DEVICE_DT_GET(CHG_CTLR);
+static struct gpio_callback chg_cb;
+static struct k_work_delayable chg_debounce_work;
+static atomic_t charge_indicator_active = ATOMIC_INIT(false);
+static uint8_t get_charging_color(void);
+#endif
+
+static uint8_t get_persistent_led_color(void);
+
+static bool charge_indicator_enabled(void) {
+#if IS_ENABLED(CONFIG_RGBLED_WIDGET_CHARGING_INDICATOR)
+    return atomic_get(&charge_indicator_active);
+#else
+    return false;
+#endif
+}
+
+static uint8_t get_persistent_led_color(void) {
+#if IS_ENABLED(CONFIG_RGBLED_WIDGET_CHARGING_INDICATOR)
+    if (charge_indicator_enabled()) {
+        return get_charging_color();
+    }
+#endif
+
+#if SHOW_LAYER_COLORS
+    return led_layer_color;
+#else
+    return 0;
+#endif
+}
 
 // low-level method to control the LED
 static void set_rgb_leds(uint8_t color, uint16_t duration_ms) {
@@ -118,6 +172,17 @@ static void set_rgb_leds(uint8_t color, uint16_t duration_ms) {
 // define message queue of blink work items, that will be processed by a
 // separate thread
 K_MSGQ_DEFINE(led_msgq, sizeof(struct blink_item), 16, 1);
+
+static void queue_blink_item(const struct blink_item *blink) {
+    if (blink->duration_ms == 0 && charge_indicator_enabled()) {
+        return;
+    }
+
+    int ret = k_msgq_put(&led_msgq, blink, K_NO_WAIT);
+    if (ret < 0) {
+        LOG_WRN("LED blink queue full, dropping color %d", blink->color);
+    }
+}
 
 static void indicate_connectivity_internal(void) {
     struct blink_item blink = {.duration_ms = CONFIG_RGBLED_WIDGET_CONN_BLINK_MS};
@@ -156,7 +221,7 @@ static void indicate_connectivity_internal(void) {
     }
 #endif
 
-    k_msgq_put(&led_msgq, &blink, K_NO_WAIT);
+    queue_blink_item(&blink);
 }
 
 static int led_output_listener_cb(const zmk_event_t *eh) {
@@ -167,9 +232,10 @@ static int led_output_listener_cb(const zmk_event_t *eh) {
 }
 
 // debouncing to ignore all but last connectivity event, to prevent repeat blinks
-static struct k_work_delayable indicate_connectivity_work;
 static void indicate_connectivity_cb(struct k_work *work) { indicate_connectivity_internal(); }
-void indicate_connectivity() { k_work_reschedule(&indicate_connectivity_work, K_MSEC(16)); }
+void indicate_connectivity() {
+    k_work_reschedule(&indicate_connectivity_work, K_MSEC(16));
+}
 
 ZMK_LISTENER(led_output_listener, led_output_listener_cb);
 
@@ -193,6 +259,10 @@ static inline uint8_t get_battery_color(uint8_t battery_level) {
                 color_names[CONFIG_RGBLED_WIDGET_BATTERY_COLOR_MISSING]);
         return CONFIG_RGBLED_WIDGET_BATTERY_COLOR_MISSING;
     }
+    if (battery_level <= CONFIG_RGBLED_WIDGET_BATTERY_LEVEL_CRITICAL) {
+        LOG_BATTERY(battery_level, CRITICAL);
+        return CONFIG_RGBLED_WIDGET_BATTERY_COLOR_CRITICAL;
+    }
     if (battery_level >= CONFIG_RGBLED_WIDGET_BATTERY_LEVEL_HIGH) {
         LOG_BATTERY(battery_level, HIGH);
         return CONFIG_RGBLED_WIDGET_BATTERY_COLOR_HIGH;
@@ -204,6 +274,104 @@ static inline uint8_t get_battery_color(uint8_t battery_level) {
     LOG_BATTERY(battery_level, LOW);
     return CONFIG_RGBLED_WIDGET_BATTERY_COLOR_LOW;
 }
+
+#if IS_ENABLED(CONFIG_RGBLED_WIDGET_CHARGING_INDICATOR)
+static uint8_t get_charging_color(void) {
+    return get_battery_color(zmk_battery_state_of_charge());
+}
+
+static void apply_base_led_state(void) {
+#if SHOW_LAYER_COLORS
+    set_rgb_leds(led_layer_color, 0);
+#else
+    set_rgb_leds(0, 0);
+#endif
+}
+
+static void refresh_widget_indicators(void) {
+    apply_base_led_state();
+    indicate_battery();
+    indicate_connectivity();
+}
+
+static void set_charge_indicator_state(bool charging) {
+    bool was_charging = atomic_set(&charge_indicator_active, charging);
+
+    if (charging == was_charging) {
+        if (charging) {
+            set_rgb_leds(get_charging_color(), 0);
+        }
+        return;
+    }
+
+    if (charging) {
+        LOG_INF("Charging detected, preserving charging indicator state");
+        set_rgb_leds(get_charging_color(), 0);
+    } else {
+        LOG_INF("Charging ended, restoring widget output");
+        if (initialized) {
+            refresh_widget_indicators();
+        } else {
+            apply_base_led_state();
+        }
+    }
+}
+
+static bool read_charging(void) {
+    int raw = gpio_pin_get_raw(chg_dev, CHG_PIN_NUM);
+
+    if (raw < 0) {
+        LOG_ERR("Failed to read charging status: %d", raw);
+        return charge_indicator_enabled();
+    }
+
+    return raw == 0;
+}
+
+static void chg_debounce_cb(struct k_work *work) {
+    ARG_UNUSED(work);
+    set_charge_indicator_state(read_charging());
+}
+
+static void chg_handler(const struct device *port, struct gpio_callback *cb, uint32_t pins) {
+    ARG_UNUSED(port);
+    ARG_UNUSED(cb);
+    ARG_UNUSED(pins);
+
+    k_work_reschedule(&chg_debounce_work, K_MSEC(8));
+}
+
+static int init_charge_indicator(void) {
+    if (!device_is_ready(chg_dev)) {
+        LOG_ERR("Charging GPIO controller not ready");
+        return -ENODEV;
+    }
+
+    int ret = gpio_pin_configure(chg_dev, CHG_PIN_NUM, CHG_PIN_FLAGS);
+    if (ret < 0) {
+        LOG_ERR("Charging GPIO config failed: %d", ret);
+        return ret;
+    }
+
+    k_work_init_delayable(&chg_debounce_work, chg_debounce_cb);
+    set_charge_indicator_state(read_charging());
+
+    ret = gpio_pin_interrupt_configure(chg_dev, CHG_PIN_NUM, GPIO_INT_EDGE_BOTH);
+    if (ret < 0) {
+        LOG_ERR("Charging GPIO interrupt config failed: %d", ret);
+        return ret;
+    }
+
+    gpio_init_callback(&chg_cb, chg_handler, BIT(CHG_PIN_NUM));
+    ret = gpio_add_callback(chg_dev, &chg_cb);
+    if (ret < 0) {
+        LOG_ERR("Charging GPIO callback setup failed: %d", ret);
+        return ret;
+    }
+
+    return 0;
+}
+#endif
 
 void indicate_battery(void) {
     struct blink_item blink = {.duration_ms = CONFIG_RGBLED_WIDGET_BATTERY_BLINK_MS};
@@ -218,7 +386,7 @@ void indicate_battery(void) {
     };
 
     blink.color = get_battery_color(battery_level);
-    k_msgq_put(&led_msgq, &blink, K_NO_WAIT);
+    queue_blink_item(&blink);
 #endif
 
 #if IS_ENABLED(CONFIG_RGBLED_WIDGET_BATTERY_SHOW_PERIPHERALS) ||                                   \
@@ -245,7 +413,7 @@ void indicate_battery(void) {
 
             LOG_INF("Got battery level for peripheral %d:", i);
             blink.color = get_battery_color(peripheral_level);
-            k_msgq_put(&led_msgq, &blink, K_NO_WAIT);
+            queue_blink_item(&blink);
         } else {
             LOG_ERR("Error looking up battery level for peripheral %d", i);
         }
@@ -258,6 +426,13 @@ static int led_battery_listener_cb(const zmk_event_t *eh) {
         return 0;
     }
 
+    if (charge_indicator_enabled()) {
+#if IS_ENABLED(CONFIG_RGBLED_WIDGET_CHARGING_INDICATOR)
+        set_rgb_leds(get_charging_color(), 0);
+#endif
+        return 0;
+    }
+
     // check if we are in critical battery levels at state change, blink if we are
     uint8_t battery_level = as_zmk_battery_state_changed(eh)->state_of_charge;
 
@@ -266,7 +441,7 @@ static int led_battery_listener_cb(const zmk_event_t *eh) {
 
         struct blink_item blink = {.duration_ms = CONFIG_RGBLED_WIDGET_BATTERY_BLINK_MS,
                                    .color = CONFIG_RGBLED_WIDGET_BATTERY_COLOR_CRITICAL};
-        k_msgq_put(&led_msgq, &blink, K_NO_WAIT);
+        queue_blink_item(&blink);
     }
     return 0;
 }
@@ -276,7 +451,6 @@ ZMK_LISTENER(led_battery_listener, led_battery_listener_cb);
 ZMK_SUBSCRIPTION(led_battery_listener, zmk_battery_state_changed);
 #endif // IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING)
 
-uint8_t led_layer_color = 0;
 #if SHOW_LAYER_COLORS
 void update_layer_color(void) {
     uint8_t index = zmk_keymap_highest_layer_active();
@@ -285,7 +459,7 @@ void update_layer_color(void) {
         led_layer_color = layer_color_idx[index];
         struct blink_item color = {.color = led_layer_color};
         LOG_INF("Setting layer color to %s for layer %d", color_names[led_layer_color], index);
-        k_msgq_put(&led_msgq, &color, K_NO_WAIT);
+        queue_blink_item(&color);
     }
 }
 
@@ -296,7 +470,13 @@ static int led_layer_color_listener_cb(const zmk_event_t *eh) {
     if (ev != NULL) {
         switch (ev->state) {
         case ZMK_ACTIVITY_SLEEP:
-            LOG_INF("Detected sleep activity state, turn off LED");
+            LOG_INF("Detected sleep activity state");
+#if IS_ENABLED(CONFIG_RGBLED_WIDGET_CHARGING_INDICATOR)
+            if (charge_indicator_enabled()) {
+                set_rgb_leds(get_charging_color(), 0);
+                break;
+            }
+#endif
             set_rgb_leds(0, 0);
             break;
         default: // not handling IDLE and ACTIVE yet
@@ -326,22 +506,21 @@ void indicate_layer(void) {
                                             .sleep_ms = CONFIG_RGBLED_WIDGET_LAYER_BLINK_MS};
     static const struct blink_item last_blink = {.duration_ms = CONFIG_RGBLED_WIDGET_LAYER_BLINK_MS,
                                                  .color = CONFIG_RGBLED_WIDGET_LAYER_COLOR};
+
     LOG_INF("Blinking %d times %s for layer change", index,
             color_names[CONFIG_RGBLED_WIDGET_LAYER_COLOR]);
 
     for (int i = 0; i < index; i++) {
         if (i < index - 1) {
-            k_msgq_put(&led_msgq, &blink, K_NO_WAIT);
+            queue_blink_item(&blink);
         } else {
-            k_msgq_put(&led_msgq, &last_blink, K_NO_WAIT);
+            queue_blink_item(&last_blink);
         }
     }
 }
 #endif // !IS_ENABLED(CONFIG_ZMK_SPLIT) || IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
 
 #if SHOW_LAYER_CHANGE
-static struct k_work_delayable layer_indicate_work;
-
 static int led_layer_listener_cb(const zmk_event_t *eh) {
     // ignore if not initialized yet or layer off events
     if (initialized && as_zmk_layer_state_changed(eh)->state) {
@@ -371,6 +550,8 @@ extern void led_process_thread(void *d0, void *d1, void *d2) {
         // wait until a blink item is received and process it
         struct blink_item blink;
         k_msgq_get(&led_msgq, &blink, K_FOREVER);
+        uint8_t restore_color = get_persistent_led_color();
+
         if (blink.duration_ms > 0) {
             LOG_DBG("Got a blink item from msgq, color %d, duration %d", blink.color,
                     blink.duration_ms);
@@ -380,11 +561,11 @@ extern void led_process_thread(void *d0, void *d1, void *d2) {
                 set_rgb_leds(0, CONFIG_RGBLED_WIDGET_INTERVAL_MS);
             }
             set_rgb_leds(blink.color, blink.duration_ms);
-            if (blink.color == led_layer_color && blink.color > 0) {
+            if (blink.color == restore_color && blink.color > 0) {
                 set_rgb_leds(0, CONFIG_RGBLED_WIDGET_INTERVAL_MS);
             }
-            // wait interval before processing another blink
-            set_rgb_leds(led_layer_color,
+            // Restore whichever persistent state was active before the blink.
+            set_rgb_leds(restore_color,
                          blink.sleep_ms > 0 ? blink.sleep_ms : CONFIG_RGBLED_WIDGET_INTERVAL_MS);
 
         } else {
@@ -403,6 +584,13 @@ extern void led_init_thread(void *d0, void *d1, void *d2) {
     ARG_UNUSED(d0);
     ARG_UNUSED(d1);
     ARG_UNUSED(d2);
+
+#if IS_ENABLED(CONFIG_RGBLED_WIDGET_CHARGING_INDICATOR)
+    int ret = init_charge_indicator();
+    if (ret < 0) {
+        LOG_ERR("Failed to initialize charging indicator: %d", ret);
+    }
+#endif
 
 #if IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING)
     // check and indicate battery level on thread start

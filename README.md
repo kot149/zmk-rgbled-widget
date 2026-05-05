@@ -34,6 +34,13 @@ You can pick one of the following methods (off by default) to indicate the highe
 
 These layer indicators will only be active on the central part of a split keyboard, since peripheral parts aren't aware of the layer information.
 
+### Charging status
+
+- Enable `CONFIG_RGBLED_WIDGET_CHARGING_INDICATOR` to let the widget take control of the RGB LED while the board is charging
+- During charging, the LED shows the charging indicator using the existing battery thresholds and colors
+- Temporary battery, connectivity, and layer blinks still run and then restore the charging indicator state
+- When not charging, the RGB LED is left to the normal widget indicators
+
 > [!TIP]
 > Also see [below](#showing-status-on-demand) for keymap behaviors you can use to show the battery and connection status on demand.
 
@@ -167,6 +174,15 @@ The non-default ones (second and third below) only work on central parts of spli
 </details>
 
 <details>
+<summary>Charging-related</summary>
+
+| Name                                      | Description                                                        | Default |
+| ----------------------------------------- | ------------------------------------------------------------------ | ------- |
+| `CONFIG_RGBLED_WIDGET_CHARGING_INDICATOR` | Enable charging detection and keep the charging indicator active between temporary widget blinks | `n`     |
+
+</details>
+
+<details>
 <summary>Layers-related</summary>
 
 Layer indicator only works on non-splits and central parts of splits.
@@ -259,4 +275,22 @@ Finally, turn on the widget in the configuration:
 
 ```ini
 CONFIG_RGBLED_WIDGET=y
+```
+
+To use the charging indicator as well, add a `chg_stat` node label in a board or shield overlay:
+
+```dts
+/ {
+    chg_stat: chg_stat {
+        compatible = "custom,chg-stat";
+        gpios = <&gpio0 17 GPIO_ACTIVE_LOW>;
+        status = "okay";
+    };
+};
+```
+
+Then enable the feature in your `.conf`:
+
+```ini
+CONFIG_RGBLED_WIDGET_CHARGING_INDICATOR=y
 ```

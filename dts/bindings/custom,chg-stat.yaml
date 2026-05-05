@@ -1,0 +1,18 @@
+# Copyright (c) 2024 The ZMK Contributors
+# SPDX-License-Identifier: MIT
+
+description: |
+  Custom charge status indicator.
+  Detects charging state from a GPIO pin. This binding is intended to be used
+  with a `chg_stat` node label in the board's devicetree.
+
+compatible: "custom,chg-stat"
+
+properties:
+  gpios:
+    type: phandle-array
+    required: true
+    description: |
+      Specifies the GPIO pin connected to the charge status signal.
+      The driver configures this pin as an input with a pull-up and reads the raw level.
+      A raw level of `0` indicates charging, while `1` indicates not charging.
